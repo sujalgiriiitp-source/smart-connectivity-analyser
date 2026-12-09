@@ -417,6 +417,12 @@ function setupButtons() {
         void loadNetworkHistory();
     });
 
+    // Compare two saved diagnostic runs (Issue #166).
+    $("historyCompareButton")?.addEventListener(
+        "click",
+        renderHistoryComparison
+    );
+
     $("detectLocation")?.addEventListener(
         "click",
         detectLocation
@@ -1803,6 +1809,290 @@ function setHistoryLoadingState(loading) {
     }
 }
 
+/* ─── History comparison (Issue #166) ──────────────────── */
+
+// Metrics compared between two saved diagnostic runs. The
+// normalized history record keys are used (ping, not ping_ms).
+// higherIsBetter decides whether a change is an improvement.
+const HISTORY_COMPARISON_METRICS = Object.freeze([
+    { key: "download_mbps", label: "Download", unit: "Mbps", decimals: 1, higherIsBetter: true },
+    { key: "upload_mbps", label: "Upload", unit: "Mbps", decimals: 1, higherIsBetter: true },
+    { key: "ping", label: "Ping", unit: "ms", decimals: 0, higherIsBetter: false },
+    { key: "jitter", label: "Jitter", unit: "ms", decimals: 0, higherIsBetter: false },
+    { key: "packet_loss", label: "Packet loss", unit: "%", decimals: 1, higherIsBetter: false },
+    { key: "connectivity_score", label: "Connectivity score", unit: "", decimals: 0, higherIsBetter: true }
+]);
+
+const HISTORY_COMPARISON_VERDICTS = Object.freeze({
+    improved: "Improved",
+    worsened: "Worsened",
+    unchanged: "No change",
+    unavailable: "Unavailable"
+});
+
+/**
+ * Compare two history records. Pure: no DOM access, so it is
+ * unit-testable in Node.
+ *
+ * Missing measurements stay unavailable (null) and are never
+ * treated as zero. The percentage change is omitted (null) when
+ * either value is unavailable or the previous value is zero, so
+ * a zero baseline can never produce a misleading percentage.
+ * A real zero as the current value is a genuine measurement and
+ * is compared normally.
+ */
+function compareHistorySessions(previous = {}, current = {}) {
+    const prev = normalizeHistoryItem(previous);
+    const curr = normalizeHistoryItem(current);
+
+    const rows = HISTORY_COMPARISON_METRICS.map((metric) => {
+        const previousValue = prev[metric.key];
+        const currentValue = curr[metric.key];
+        const available =
+            previousValue !== null && currentValue !== null;
+
+        const absoluteChange = available
+            ? currentValue - previousValue
+            : null;
+        const percentChange =
+            available && previousValue !== 0
+                ? (absoluteChange / previousValue) * 100
+                : null;
+
+        let verdict = "unavailable";
+        if (available) {
+            if (absoluteChange === 0) {
+                verdict = "unchanged";
+            } else if (
+                (absoluteChange > 0) === metric.higherIsBetter
+            ) {
+                verdict = "improved";
+            } else {
+                verdict = "worsened";
+            }
+        }
+
+        return {
+            ...metric,
+            previous: previousValue,
+            current: currentValue,
+            absoluteChange,
+            percentChange,
+            verdict
+        };
+    });
+
+    return { previous: prev, current: curr, rows };
+}
+
+function formatComparisonValue(value, metric) {
+    if (value === null || value === undefined) return "—";
+    return formatMetric(value, metric.unit, metric.decimals);
+}
+
+function formatComparisonChange(value, metric, isPercent = false) {
+    if (value === null || value === undefined) return "—";
+    const sign = value > 0 ? "+" : "";
+    if (isPercent) return `${sign}${value.toFixed(1)}%`;
+    return `${sign}${formatMetric(value, metric.unit, metric.decimals)}`;
+}
+
+function historyCompareOptionLabel(item) {
+    const when = new Date(item.timestamp);
+    const time = Number.isFinite(when.getTime())
+        ? when.toLocaleString()
+        : item.timestamp;
+    const score =
+        item.connectivity_score == null
+            ? "—"
+            : `${Number(item.connectivity_score).toFixed(0)} score`;
+    return `${time} · ${score}`;
+}
+
+/**
+ * Fill the two compare selectors from the loaded history.
+ * Keeps a previous choice when it still exists; otherwise the
+ * two most recent runs are selected (previous = second latest,
+ * current = latest). The controls stay disabled until at least
+ * two saved sessions exist.
+ */
+function populateHistoryCompareOptions(records = sessionTests) {
+    const previousSelect = $("historyComparePrevious");
+    const currentSelect = $("historyCompareCurrent");
+    const button = $("historyCompareButton");
+    const message = $("historyCompareMessage");
+    const results = $("historyCompareResults");
+
+    const usable = (records || []).filter(
+        (item) => Number.isSafeInteger(item.id) && item.id > 0
+    );
+
+    [previousSelect, currentSelect].forEach((select) => {
+        if (
+            !select ||
+            typeof select.replaceChildren !== "function" ||
+            typeof document === "undefined" ||
+            typeof document.createElement !== "function"
+        ) {
+            return;
+        }
+        const keptValue = select.value;
+        select.replaceChildren();
+        usable.forEach((item) => {
+            const option = document.createElement("option");
+            option.value = String(item.id);
+            option.textContent = historyCompareOptionLabel(item);
+            select.appendChild(option);
+        });
+        if (usable.some((item) => String(item.id) === keptValue)) {
+            select.value = keptValue;
+        }
+    });
+
+    if (usable.length >= 2) {
+        if (previousSelect && !previousSelect.value) {
+            previousSelect.value = String(usable[usable.length - 2].id);
+        }
+        if (currentSelect && !currentSelect.value) {
+            currentSelect.value = String(usable[usable.length - 1].id);
+        }
+        if (
+            previousSelect &&
+            currentSelect &&
+            previousSelect.value &&
+            previousSelect.value === currentSelect.value
+        ) {
+            previousSelect.value = String(usable[usable.length - 2].id);
+        }
+    }
+
+    const enabled = usable.length >= 2;
+    if (previousSelect) previousSelect.disabled = !enabled;
+    if (currentSelect) currentSelect.disabled = !enabled;
+    if (button) button.disabled = !enabled;
+    if (results) results.hidden = true;
+    if (message) {
+        message.textContent = enabled
+            ? ""
+            : "Run at least two network tests to compare diagnostic runs.";
+    }
+
+    return usable.length;
+}
+
+/**
+ * Render the comparison table for the two selected sessions.
+ * Returns the comparison object, or null when the selection is
+ * invalid (message explains why, results stay hidden).
+ */
+function renderHistoryComparison() {
+    const previousSelect = $("historyComparePrevious");
+    const currentSelect = $("historyCompareCurrent");
+    const message = $("historyCompareMessage");
+    const results = $("historyCompareResults");
+
+    const fail = (text) => {
+        if (message) message.textContent = text;
+        if (results) results.hidden = true;
+        return null;
+    };
+
+    const previousId = Number(previousSelect?.value);
+    const currentId = Number(currentSelect?.value);
+
+    if (
+        !Number.isSafeInteger(previousId) ||
+        !Number.isSafeInteger(currentId)
+    ) {
+        return fail("Pick two saved diagnostic runs to compare.");
+    }
+
+    if (previousId === currentId) {
+        return fail("Pick two different sessions to compare.");
+    }
+
+    const previous = sessionTests.find((item) => item.id === previousId);
+    const current = sessionTests.find((item) => item.id === currentId);
+
+    if (!previous || !current) {
+        return fail(
+            "One of the selected sessions is no longer in the loaded history. Reload the history and try again."
+        );
+    }
+
+    const comparison = compareHistorySessions(previous, current);
+
+    // Small DOM stubs in tests may not implement the methods the
+    // table needs; the pure comparison is still returned.
+    if (
+        !results ||
+        typeof results.replaceChildren !== "function" ||
+        typeof document === "undefined" ||
+        typeof document.createElement !== "function"
+    ) {
+        if (message) message.textContent = "";
+        return comparison;
+    }
+
+    const caption = document.createElement("p");
+    caption.className = "text-xs text-slate-600 pb-2";
+    caption.textContent =
+        `Comparing ${historyCompareOptionLabel(previous)} ` +
+        `with ${historyCompareOptionLabel(current)}.`;
+
+    const table = document.createElement("table");
+    table.className = "w-full text-xs text-left";
+
+    const thead = document.createElement("thead");
+    const headerRow = document.createElement("tr");
+    ["Metric", "Previous", "Current", "Change", "% change", "Result"].forEach(
+        (label) => {
+            const th = document.createElement("th");
+            th.className = "py-1.5 pr-2 font-semibold text-slate-600";
+            th.textContent = label;
+            headerRow.appendChild(th);
+        }
+    );
+    thead.appendChild(headerRow);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    comparison.rows.forEach((row) => {
+        const tr = document.createElement("tr");
+        tr.className = "border-t border-slate-200";
+        const verdictClass =
+            row.verdict === "improved"
+                ? " text-emerald-600 font-semibold"
+                : row.verdict === "worsened"
+                    ? " text-rose-600 font-semibold"
+                    : "";
+        const cells = [
+            row.label,
+            formatComparisonValue(row.previous, row),
+            formatComparisonValue(row.current, row),
+            formatComparisonChange(row.absoluteChange, row),
+            formatComparisonChange(row.percentChange, row, true),
+            HISTORY_COMPARISON_VERDICTS[row.verdict]
+        ];
+        cells.forEach((text, index) => {
+            const td = document.createElement("td");
+            td.className =
+                "py-1.5 pr-2 text-slate-700" +
+                (index === 5 ? verdictClass : "");
+            td.textContent = text;
+            tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+
+    results.replaceChildren(caption, table);
+    results.hidden = false;
+    if (message) message.textContent = "";
+
+    return comparison;
+}
+
 
 function setHistoryFilterMessage(message, isError = false) {
     const element = $("historyFilterMessage");
@@ -2173,6 +2463,7 @@ async function loadNetworkHistory(range = null) {
             );
         selectedHistoryIds.clear();
         renderHistoryRecords(sessionTests);
+        populateHistoryCompareOptions(sessionTests);
 
         if (sessionTests.length === 0) {
             updateHistoryChart([], "all");
@@ -2260,6 +2551,7 @@ async function loadNetworkHistory(range = null) {
         sessionTests = [];
         selectedHistoryIds.clear();
         renderHistoryRecords([]);
+        populateHistoryCompareOptions([]);
 
         updateHistoryChart([], "all");
 
@@ -5586,6 +5878,9 @@ if (typeof module !== "undefined" && module.exports) {
         recalibrateAnomalyThreshold,
         loadNetworkHistory,
         historyFiltersActive,
+        compareHistorySessions,
+        populateHistoryCompareOptions,
+        renderHistoryComparison,
         resolveHistoryEmptyState,
         setHistoryEmptyState,
         setHistoryLoadingState,
