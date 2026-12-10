@@ -1946,6 +1946,12 @@ function historyCompareOptionLabel(item) {
  * two most recent runs are selected (previous = second latest,
  * current = latest). The controls stay disabled until at least
  * two saved sessions exist.
+ *
+ * A native single-select auto-selects the first option as soon
+ * as it is added, so a non-empty value right after repopulating
+ * does not mean a previous choice was kept. Only a kept value
+ * that still exists counts as a retained selection; anything
+ * else is cleared here so the defaults below apply.
  */
 function populateHistoryCompareOptions(records = sessionTests) {
     const previousSelect = $("historyComparePrevious");
@@ -1977,6 +1983,11 @@ function populateHistoryCompareOptions(records = sessionTests) {
         });
         if (usable.some((item) => String(item.id) === keptValue)) {
             select.value = keptValue;
+        } else {
+           // No retained selection: clear the value the browser
+           // auto-selected (the oldest run) so the newest-run
+           // defaults below are applied.
+           select.value = "";
         }
     });
 
@@ -1993,7 +2004,11 @@ function populateHistoryCompareOptions(records = sessionTests) {
             previousSelect.value &&
             previousSelect.value === currentSelect.value
         ) {
+           // Both selectors retained the same session: fall back
+           // to the two most recent runs instead of leaving a
+           // selection that can never compare.
             previousSelect.value = String(usable[usable.length - 2].id);
+           currentSelect.value = String(usable[usable.length - 1].id);
         }
     }
 
