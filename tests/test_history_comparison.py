@@ -24,7 +24,15 @@ COMPARABLE_FIELDS = (
 
 
 def test_two_saved_runs_expose_every_comparable_field(client):
-    first = {**VALID_TEST, "download_mbps": 50.0, "ping_ms": 20}
+    # Fixed timestamps: VALID_TEST stamps "now", so relying on it
+    # would flip the chronological order once the run date passes
+    # the second run's timestamp.
+    first = {
+        **VALID_TEST,
+        "timestamp": "2026-12-08T10:00:00.000Z",
+        "download_mbps": 50.0,
+        "ping_ms": 20,
+    }
     second = {
         **VALID_TEST,
         "timestamp": "2026-12-09T10:00:00.000Z",
