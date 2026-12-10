@@ -90,6 +90,19 @@ function createElement(tagName = "div") {
         },
         appendChild: (child) => {
             children.push(child);
+            // A native single-select auto-selects the first option
+            // as soon as it is added, so a fresh select reports a
+            // value even though no choice was made. Mirror that
+            // here so the defaults logic is tested against real
+            // browser behaviour instead of an empty value.
+            if (
+                element.value === "" &&
+                child &&
+                typeof child.value === "string" &&
+                child.value !== ""
+) {
+                element.value = child.value;
+            }
             return child;
         },
         append: (...nodes) => {
@@ -97,7 +110,11 @@ function createElement(tagName = "div") {
         },
         replaceChildren: (...nodes) => {
             children.length = 0;
-            nodes.forEach((node) => children.push(node));
+            // Removing every option clears the selection, as in a
+            // real single-select: the value is empty until an
+            // option is added.
+            element.value = "";
+            nodes.forEach((node) => element.appendChild(node));
         },
         click: () => {
             element.clicked = true;
@@ -202,6 +219,18 @@ const secondRun = {
     jitter_ms: 4,
     packet_loss: 0,
     connectivity_score: 88,
+    network_type: "Wi-Fi"
+};
+
+const thirdRun = {
+    id: 3,
+    timestamp: "2026-12-10T10:00:00.000Z",
+    download_mbps: 90,
+    upload_mbps: 12,
+    ping_ms: 18,
+    jitter_ms: 3,
+    packet_loss: 0,
+    connectivity_score: 92,
     network_type: "Wi-Fi"
 };
 
@@ -320,6 +349,102 @@ test("loading two runs enables compare and defaults to the two most recent", asy
         assert.equal(current.disabled, false);
         assert.equal(doc.getElementById("historyCompareButton").disabled, false);
         assert.equal(doc.getElementById("historyCompareMessage").textContent, "");
+    } finally {
+        global.fetch = originalFetch;
+        delete global.document;
+    }
+});
+
+test("with three runs the current selector defaults to the newest run", async () => {
+    const doc = installDom();
+    const originalFetch = global.fetch;
+    global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => [firstRun, secondRun, thirdRun]
+    });
+                                try {
+        await loadNetworkHistory();
+        // A native select auto-selects the first (oldest) option on
+        // load; the defaults must still be the two most recent.
+                                    assert.equal(doc.getElementById("historyComparePrevious").value, "2");
+                                    assert.equal(doc.getElementById("historyCompareCurrent").value, "3");
+                                } finally {
+                                    global.fetch = originalFetch;
+                                    delete global.document;
+                                }
+                                });
+
+test("reloading keeps selections that still exist", async () => {
+    const doc = installDom();
+    const originalFetch = global.fetch;
+    global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => [firstRun, secondRun, thirdRun]
+    });
+                                try {
+        await loadNetworkHistory();
+    
+        doc.getElementById("historyComparePrevious").value = "1";
+    doc.getElementById("historyCompareCurrent").value = "3";
+    
+            await loadNetworkHistory();
+
+                                    assert.equal(doc.getElementById("historyComparePrevious").value, "1");
+                                    assert.equal(doc.getElementById("historyCompareCurrent").value, "3");
+                                } finally {
+                                    global.fetch = originalFetch;
+                                    delete global.document;
+                                }
+                                });
+
+test("a selection that no longer exists falls back to the two most recent", async () => {
+    const doc = installDom();
+    const originalFetch = global.fetch;
+    let runs = [firstRun, secondRun, thirdRun];
+    global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => runs
+    });
+
+    try {
+        await loadNetworkHistory();
+
+        doc.getElementById("historyComparePrevious").value = "1";
+        doc.getElementById("historyCompareCurrent").value = "3";
+
+        runs = [secondRun, thirdRun];
+        await loadNetworkHistory();
+
+        assert.equal(doc.getElementById("historyComparePrevious").value, "2");
+        assert.equal(doc.getElementById("historyCompareCurrent").value, "3");
+    } finally {
+        global.fetch = originalFetch;
+        delete global.document;
+    }
+});
+
+test("both selectors on the same session reset to the two most recent", async () => {
+    const doc = installDom();
+    const originalFetch = global.fetch;
+    global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => [firstRun, secondRun, thirdRun]
+    });
+
+    try {
+        await loadNetworkHistory();
+
+        doc.getElementById("historyComparePrevious").value = "3";
+        doc.getElementById("historyCompareCurrent").value = "3";
+
+        await loadNetworkHistory();
+
+        assert.equal(doc.getElementById("historyComparePrevious").value, "2");
+        assert.equal(doc.getElementById("historyCompareCurrent").value, "3");
     } finally {
         global.fetch = originalFetch;
         delete global.document;
